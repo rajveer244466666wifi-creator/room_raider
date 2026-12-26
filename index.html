@@ -56,8 +56,14 @@ function openPeer(id){
   return new Promise((ok,fail)=>{
     const peer=id?new Peer(id):new Peer();
     const timer=setTimeout(()=>{peer.destroy();fail(new Error('timeout'))},12000);
-    peer.on('open',()=>{clearTimeout(timer);ok(peer)});
-    peer.on('error',e=>{clearTimeout(timer);peer.destroy();fail(e)});
+    let opened=false;
+    peer.on('open',()=>{opened=true;clearTimeout(timer);ok(peer)});
+    // A network blip after opening must not close the room; only a failed start does.
+    peer.on('error',e=>{if(!opened){clearTimeout(timer);peer.destroy();fail(e)}});
+    // Register again with the same id when the phone sleeps or changes network.
+    const again=()=>{if(opened&&!peer.destroyed&&peer.disconnected)peer.reconnect()};
+    peer.on('disconnected',()=>setTimeout(again,1000));
+    const tick=setInterval(()=>{if(peer.destroyed){clearInterval(tick);return}again()},3000);
   });
 }
 async function joinRoom(code){
@@ -867,7 +873,7 @@ async function enter(asHost){
     await room.presence({name:myName(),host:asHost,at:joinedAt,match:null,m:0,score:0,hp:100,pid,dmg:{},ready:false});
     sentReady=false;shirts.clear();
     if(!asHost){
-      for(let i=0;i<20&&!host();i++)await wait(200);
+      for(let i=0;i<60&&!host();i++)await wait(200);
       if(!host()){await leave();$('roommsg').textContent=T.noRoom;busy=false;return}
       await wait(500);
       const ahead=peers().filter(p=>!p.sameTab&&p.presence.at<joinedAt).length;
