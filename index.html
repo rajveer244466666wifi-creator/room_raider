@@ -209,7 +209,7 @@ const TAG={
  save:['Save colour','रंग सेव करें','ਰੰਗ ਸੇਵ ਕਰੋ'],
  cancel:['Cancel','रद्द करें','ਰੱਦ ਕਰੋ'],
  scanHint:['Put the + on the shirt of','+ को इसकी शर्ट पर रखें:','+ ਨੂੰ ਇਸ ਦੀ ਕਮੀਜ਼ ਉੱਤੇ ਰੱਖੋ:'],
- badColor:['Colour not clear. Use a bright, plain shirt in good light.','रंग साफ़ नहीं है। अच्छी रोशनी में चमकीली, सादी शर्ट पहनें।','ਰੰਗ ਸਾਫ਼ ਨਹੀਂ ਹੈ। ਚੰਗੀ ਰੋਸ਼ਨੀ ਵਿੱਚ ਚਮਕੀਲੀ, ਸਾਦੀ ਕਮੀਜ਼ ਪਾਓ।'],
+ badColor:['Colour not clear. Put the + on one plain part of the cloth, in good light.','रंग साफ़ नहीं है। अच्छी रोशनी में + को कपड़े के एक सादे हिस्से पर रखें।','ਰੰਗ ਸਾਫ਼ ਨਹੀਂ ਹੈ। ਚੰਗੀ ਰੋਸ਼ਨੀ ਵਿੱਚ + ਨੂੰ ਕੱਪੜੇ ਦੇ ਇੱਕ ਸਾਦੇ ਹਿੱਸੇ \'ਤੇ ਰੱਖੋ।'],
  sameColor:['Too similar to another friend. Change shirt colour.','यह रंग दूसरे दोस्त जैसा है। शर्ट का रंग बदलें।','ਇਹ ਰੰਗ ਦੂਜੇ ਦੋਸਤ ਵਰਗਾ ਹੈ। ਕਮੀਜ਼ ਦਾ ਰੰਗ ਬਦਲੋ।'],
  needAll:['For B, everyone needs the camera and must scan every friend\'s shirt.','B के लिए सभी को कैमरा चालू करके हर दोस्त की शर्ट स्कैन करनी होगी।','B ਲਈ ਸਾਰਿਆਂ ਨੂੰ ਕੈਮਰਾ ਚਲਾ ਕੇ ਹਰ ਦੋਸਤ ਦੀ ਕਮੀਜ਼ ਸਕੈਨ ਕਰਨੀ ਪਵੇਗੀ।'],
  damage:['Damage','नुकसान','ਨੁਕਸਾਨ'],
@@ -323,14 +323,24 @@ function patch(x,y,radius){
   return out;
 }
 function shirtColor(){
-  const all=patch(cv.width/2,cv.height/2,24),bright=all.filter(c=>c.s>.4&&c.v>.25);
-  if(!all.length||bright.length<all.length*.6)return null;
-  const rad=Math.PI/180;
-  const h=(Math.atan2(bright.reduce((n,c)=>n+Math.sin(c.h*rad),0),bright.reduce((n,c)=>n+Math.cos(c.h*rad),0))/rad+360)%360;
-  const near=bright.filter(c=>hueGap(c.h,h)<=18);
-  if(near.length<all.length*.6)return null;
-  const mean=k=>near.reduce((n,c)=>n+c[k],0)/near.length;
-  return{h,s:mean('s'),v:mean('v')};
+  const all=patch(cv.width/2,cv.height/2,24),n=all.length;
+  if(!n)return null;
+  const mean=(list,k)=>list.reduce((t,c)=>t+c[k],0)/list.length,rad=Math.PI/180;
+  const hueOf=list=>(Math.atan2(list.reduce((t,c)=>t+Math.sin(c.h*rad),0),list.reduce((t,c)=>t+Math.cos(c.h*rad),0))/rad+360)%360;
+  const dim=all.filter(c=>c.v<.34);
+  if(dim.length>=n*.7)return{dark:true,h:0,s:0,v:mean(dim,'v')};
+  const bright=all.filter(c=>c.s>.4&&c.v>.25);
+  if(bright.length>=n*.6){
+    const h=hueOf(bright),near=bright.filter(c=>hueGap(c.h,h)<=18);
+    if(near.length>=n*.6)return{h,s:mean(near,'s'),v:mean(near,'v')};
+  }
+  // faded colours: light blue, sage, grey, white
+  const mid=k=>all.map(c=>c[k]).sort((a,b)=>a-b)[n>>1],ms=mid('s'),mv=mid('v');
+  let near=all.filter(c=>Math.abs(c.s-ms)<=.1&&Math.abs(c.v-mv)<=.2);
+  if(near.length<n*.6)return null;
+  const h=hueOf(near);
+  if(ms>=.14){near=near.filter(c=>hueGap(c.h,h)<=22);if(near.length<n*.6)return null}
+  return{plain:true,h,s:mean(near,'s'),v:mean(near,'v')};
 }
 // Face detection on the part of the camera picture that is on screen.
 const view=document.createElement('canvas'),vctx=view.getContext('2d',{willReadFrequently:true});
@@ -358,16 +368,23 @@ function zones(f){
 }
 const inside=(x,y,b)=>x>=b.x&&x<=b.x+b.w&&y>=b.y&&y<=b.y+b.h;
 function colorMatch(px,c){
+  if(c.plain)return px.filter(q=>Math.abs(q.s-c.s)<=.1&&Math.abs(q.v-c.v)<=.22&&(c.s<.14||hueGap(q.h,c.h)<=22)).length/(px.length||1);
+  if(c.dark)return px.filter(q=>q.v<=Math.min(.4,c.v+.12)).length/(px.length||1);
   return px.filter(q=>hueGap(q.h,c.h)<=18&&q.s>=Math.max(.3,c.s-.25)&&q.v>=Math.max(.15,c.v-.35)).length/(px.length||1);
 }
 // Which friend is wearing the colour at this spot?
-function friendAt(px,rivals,least){
-  let found=null,most=least;
-  for(const p of rivals){
-    const part=Math.max(0,...(shirts.get(p.presence.pid)||[]).map(c=>colorMatch(px,c)));
-    if(part>=most){most=part;found=p.presence.pid}
+function friendAt(px,rivals,least,underFace){
+  const strength=c=>c.dark||(c.plain&&c.s<.16)?0:c.plain?1:2;
+  for(const level of[2,1,0]){
+    if(!underFace&&!level)break;
+    let found=null,most=!underFace&&level===1?Math.max(least,.7):least;
+    for(const p of rivals){
+      const part=Math.max(0,...(shirts.get(p.presence.pid)||[]).filter(c=>strength(c)===level).map(c=>colorMatch(px,c)));
+      if(part>=most){most=part;found=p.presence.pid}
+    }
+    if(found)return found;
   }
-  return found;
+  return null;
 }
 function tagShot(){
   const rivals=peers().filter(p=>!p.sameTab&&p.presence.m===match.id);
@@ -380,7 +397,7 @@ function tagShot(){
     const z=zones(f),where=['head','body','legs'].find(n=>inside(x,y,z[n]));
     if(!where)continue;
     // With one rival a face is them. With more, check the shirt under the face.
-    found=rivals.length===1?rivals[0].presence.pid:friendAt(patch(f.x+f.w/2,f.y+f.h*2,f.w*.6),rivals,.3);
+    found=rivals.length===1?rivals[0].presence.pid:friendAt(patch(f.x+f.w/2,f.y+f.h*2.1,f.w*.85),rivals,.3,true);
     if(found){part=where;mark={box:z[where],until:performance.now()+350};break}
   }
   // Face not visible (turned away): fall back to shirt colour.
@@ -936,7 +953,7 @@ $('cancel').onclick=()=>{stopScan();show('p-lobby');lobby()};
 $('save').onclick=()=>{
   const c=shirtColor();
   if(!c){$('scanmsg').textContent=T.badColor;return}
-  if([...shirts].some(([id,list])=>id!==scanning&&peers().some(p=>p.presence.pid===id)&&list.some(o=>hueGap(o.h,c.h)<30))){$('scanmsg').textContent=T.sameColor;return}
+  if([...shirts].some(([id,list])=>id!==scanning&&peers().some(p=>p.presence.pid===id)&&list.some(o=>!!o.dark===!!c.dark&&!!o.plain===!!c.plain&&(c.dark||(c.plain?Math.abs(o.s-c.s)<.08&&Math.abs(o.v-c.v)<.15&&(c.s<.14||hueGap(o.h,c.h)<25):hueGap(o.h,c.h)<30))))){$('scanmsg').textContent=T.sameColor;return}
   shirts.set(scanning,[...(shirts.get(scanning)||[]),c].slice(-3));stopScan();show('p-lobby');lobby();
 };
 function resetRange(drones){
