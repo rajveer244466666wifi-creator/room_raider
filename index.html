@@ -163,10 +163,15 @@ async function joinRoom(code){
     <ol id="players"></ol>
     <div id="scans"></div>
     <p data-t="scanTip"></p>
+    <div id="teams" hidden><p data-t="pickTeam"></p>
+      <button data-team="r" data-t="red" style="border-color:#ff5c5c"></button>
+      <button data-team="b" data-t="blue" style="border-color:#5c9dff"></button>
+    </div>
     <div id="modes" style="display:contents">
       <button data-m="A" data-t="modeA"></button>
       <button data-m="B" data-t="modeB"></button>
       <button data-m="C" data-t="modeC"></button>
+      <button data-m="D" data-t="modeD"></button>
       <button id="begin" data-t="begin"></button>
     </div>
     <p id="need" data-t="needAll"></p>
@@ -386,22 +391,76 @@ function friendAt(px,rivals,least,underFace){
   }
   return null;
 }
+// ---- Person detection: a shot only counts on something the camera recognises as a human.
+// Model: TensorFlow.js coco-ssd, downloaded the first time a room is used.
+let detector=null,detectorState='',people=[],peopleAt=0;
+const seeView=document.createElement('canvas');
+const addScript=src=>new Promise((ok,fail)=>{const s=document.createElement('script');s.src=src;s.onload=ok;s.onerror=()=>{s.remove();fail()};document.head.appendChild(s)});
+async function loadPeople(){
+  if(detectorState==='loading'||detectorState==='ready')return;
+  detectorState='loading';
+  try{
+    if(!window.cocoSsd){
+      await addScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js');
+      await addScript('https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js');
+    }
+    detector=await cocoSsd.load({base:'lite_mobilenet_v2'});
+    detectorState='ready';watchPeople();
+  }catch(e){detectorState='failed'}
+}
+// Keeps looking at the camera while a friend game is running.
+async function watchPeople(){
+  const vw=video.videoWidth,vh=video.videoHeight;
+  if(playing&&match&&match.mode!=='A'&&vw&&!document.hidden){
+    seeView.width=300;seeView.height=Math.round(300*cv.height/cv.width);
+    const k=Math.max(cv.width/vw,cv.height/vh)*zoom,up=cv.width/seeView.width,taken=performance.now();
+    seeView.getContext('2d').drawImage(video,vw/2-cv.width/2/k,vh/2-cv.height/2/k,cv.width/k,cv.height/k,0,0,seeView.width,seeView.height);
+    try{
+      const found=await detector.detect(seeView,8,.4);
+      people=found.filter(d=>d.class==='person').map(d=>({x:d.bbox[0]*up,y:d.bbox[1]*up,w:d.bbox[2]*up,h:d.bbox[3]*up}));
+      peopleAt=taken;
+    }catch(e){}
+  }else people=[];
+  setTimeout(watchPeople,120);
+}
+const seenPeople=()=>performance.now()-peopleAt<900?people:[];
+// The smallest detected person under this point of the screen.
+const personAt=(x,y)=>seenPeople().filter(b=>inside(x,y,b)).sort((a,b)=>a.w*a.h-b.w*b.h)[0]||null;
+// Which friend did this shot strike, and where? Returns null when it is not a person.
+function whoIsHit(x,y,rivals,big){
+  const box=detectorState==='ready'?personAt(x,y):null;
+  if(detectorState==='ready'&&!box)return null;
+  const only=rivals.length===1?rivals[0].presence.pid:null;
+  for(const f of findFaces()){
+    if(box&&!inside(f.x+f.w/2,f.y+f.h/2,box))continue;
+    const z=zones(f),where=['head','body','legs'].find(n=>inside(x,y,z[n]));
+    if(!where)continue;
+    const who=only||friendAt(patch(f.x+f.w/2,f.y+f.h*2.1,f.w*.85),rivals,.3,true);
+    if(who)return{who,part:where,box:z[where]};
+  }
+  // No face (turned away or hiding). Without the person detector nothing else counts.
+  if(!box)return null;
+  const rival=only&&!(shirts.get(only)||[]).length?only:
+    friendAt(patch(x,y,big?28:14),rivals,.35,true)||friendAt(patch(box.x+box.w/2,box.y+box.h*.35,box.w*.2),rivals,.3,true);
+  if(!rival)return null;
+  const down=(y-box.y)/box.h,full=box.h>box.w*2.2;
+  return{who:rival,part:full&&down<.17?'head':full&&down>.58?'legs':'body',box};
+}
 function tagShot(){
   const rivals=peers().filter(p=>!p.sameTab&&p.presence.m===match.id);
   if(!rivals.length)return;
   const big=gun.n>1,F=focal();
   const ang=Math.random()*6.283,off=big?0:Math.tan(Math.random()*gun.spread*(aiming?.35:1)*Math.PI/180)*F;
   const x=cv.width/2+Math.cos(ang)*off,y=cv.height/2+Math.sin(ang)*off;
-  let found=null,part=null;
-  for(const f of findFaces()){
-    const z=zones(f),where=['head','body','legs'].find(n=>inside(x,y,z[n]));
-    if(!where)continue;
-    // With one rival a face is them. With more, check the shirt under the face.
-    found=rivals.length===1?rivals[0].presence.pid:friendAt(patch(f.x+f.w/2,f.y+f.h*2.1,f.w*.85),rivals,.3,true);
-    if(found){part=where;mark={box:z[where],until:performance.now()+350};break}
+  if(match.mode==='D'&&match.hp<=0)return;
+  const got=whoIsHit(x,y,rivals,big);
+  if(got&&match.mode==='D'){
+    const mate=match.teams[got.who]===match.teams[pid],target=rivals.find(p=>p.presence.pid===got.who);
+    if(mate){match.last=T.mate;match.lastAt=performance.now();return}
+    if(!match.teams[got.who]||target.presence.hp<=0)return;
   }
-  // Face not visible (turned away): fall back to shirt colour.
-  if(!found){found=friendAt(patch(x,y,big?36:12),rivals,big?.3:.5);if(found)part='body'}
+  const found=got&&got.who,part=got&&got.part;
+  if(got)mark={box:got.box,until:performance.now()+350};
   if(!found)return;
   const dmg=part==='head'?gun.dmg*2:part==='legs'?Math.ceil(gun.dmg/2):gun.dmg;
   match.dmg[found]=(match.dmg[found]||0)+dmg;match.score+=dmg;
@@ -782,6 +841,10 @@ function frame(now){
   for(const o of project(now)){
     circle(o.x,o.y,o.s,'#f4f7ff');circle(o.x,o.y,o.s*.68,'#ffb02e');circle(o.x,o.y,o.s*.3,'#101627');
   }
+  if(playing&&match&&match.mode!=='A'){
+    ctx.strokeStyle='rgba(80,220,200,.75)';ctx.lineWidth=2;
+    for(const b of seenPeople())ctx.strokeRect(b.x,b.y,b.w,b.h);
+  }
   if(match&&mark&&now<mark.until){ctx.strokeStyle='#ffb02e';ctx.lineWidth=3;ctx.strokeRect(mark.box.x,mark.box.y,mark.box.w,mark.box.h)}
   if(match&&match.last&&now-match.lastAt<900){ctx.fillStyle='#ffb02e';ctx.font='700 24px system-ui';ctx.textAlign='center';ctx.fillText(match.last,cv.width/2,cv.height/2-60)}
   if(playing){drawGun(dt);drawBullets(dt)}else bullets=[];
@@ -793,6 +856,9 @@ function frame(now){
     if(match.mode==='A')$('stats').textContent=T.hits+' '+match.score+' · '+clock(match.left);
     else $('stats').textContent=[T.health+' '+match.hp,T.damage+' '+match.score,...peers().filter(p=>!p.sameTab&&p.presence.m===match.id).map(p=>String(p.presence.name).slice(0,14)+' '+(+p.presence.hp||0))].join(' · ');
   }else $('stats').textContent=T.hits+' '+hits+' · '+T.acc+' '+(shots?Math.round(hits/shots*100):0)+'% · '+T.best+' '+best;
+  if(match&&match.mode==='D')$('stats').textContent=[T[TEAM[match.teams[pid]]],match.hp>0?T.health+' '+match.hp:T.youOut,T.damage+' '+match.score,
+    ...peers().filter(p=>!p.sameTab&&p.presence.m===match.id).map(p=>(match.teams[p.presence.pid]===match.teams[pid]?'🤝 ':'')+String(p.presence.name).slice(0,14)+' '+(+p.presence.hp||0))].join(' · ');
+  if(match&&match.mode!=='A'&&detectorState!=='ready')$('stats').textContent+=' · '+(detectorState==='failed'?T.faceOnly:T.loadingPeople);
   if(quality<2&&!(match&&match.mode!=='A'))$('stats').textContent+=' · '+(quality?T.tilt:T.noMotion);
   $('ammo').textContent=loading?T.loading:gun.ammo+' / '+gun.mag;
   requestAnimationFrame(frame);
@@ -904,17 +970,23 @@ async function enter(asHost){
 }
 async function leave(){
   if(off){off();off=null}
-  stopScan();shirts.clear();
+  stopScan();shirts.clear();myTeam='';
   const r=room;room=null;isHost=false;match=null;
   if(r)try{await r.leave()}catch(e){}
 }
 function list(el,rows){
   el.replaceChildren(...rows.map(text=>{const li=document.createElement('li');li.textContent=text;return li}));
 }
+const TEAM={r:'red',b:'blue'};
+let myTeam='';
+const teamMode=()=>{const h=isHost?null:host();return(isHost?mode:h&&h.presence.mode)==='D'};
 function lobby(){
+  if(room)loadPeople();
   if(!room)return;
   list($('players'),peers().sort((a,b)=>a.presence.at-b.presence.at).slice(0,6)
-    .map(p=>String(p.presence.name).slice(0,14)+(p.presence.host?' ★':'')));
+    .map(p=>String(p.presence.name).slice(0,14)+(p.presence.host?' ★':'')+(teamMode()&&T[TEAM[p.presence.team]]?' · '+T[TEAM[p.presence.team]]:'')));
+  $('teams').hidden=!teamMode();
+  for(const b of document.querySelectorAll('[data-team]')){const on=b.dataset.team===myTeam;b.setAttribute('aria-pressed',on);b.style.background=on?(myTeam==='r'?'#a82f2f':'#2b5fb3'):''}
   const others=peers().filter(p=>!p.sameTab);
   $('scans').replaceChildren(...others.map(p=>{
     const b=document.createElement('button');
@@ -925,7 +997,8 @@ function lobby(){
   const ready=!!video.srcObject&&(others.length<2||others.every(p=>shirts.has(p.presence.pid)));
   if(ready!==sentReady){sentReady=ready;room.presence({ready})}
   const allReady=others.length>0&&ready&&others.every(p=>p.presence.ready);
-  $('begin').disabled=mode!=='A'&&!allReady;
+  const sides=new Set(peers().map(p=>p.presence.team));
+  $('begin').disabled=(mode!=='A'&&!allReady)||(mode==='D'&&!(peers().every(p=>TEAM[p.presence.team])&&sides.size===2));
   $('need').hidden=allReady;
   $('modes').hidden=!isHost;$('wait').hidden=isHost;
   for(const b of document.querySelectorAll('[data-m]'))b.setAttribute('aria-pressed',b.dataset.m===mode);
@@ -933,12 +1006,14 @@ function lobby(){
   if(!isHost&&h&&h.presence.match&&h.presence.match.id!==lastId)startMatch(h.presence.match);
   if(!$('p-end').hidden)results();
 }
-document.querySelectorAll('[data-m]').forEach(b=>b.onclick=()=>{mode=b.dataset.m;lobby()});
+document.querySelectorAll('[data-m]').forEach(b=>b.onclick=()=>{mode=b.dataset.m;if(room)room.presence({mode});lobby()});
+document.querySelectorAll('[data-team]').forEach(b=>b.onclick=()=>{myTeam=b.dataset.team;if(room)room.presence({team:myTeam});lobby()});
 $('create').onclick=()=>enter(true);
 $('join').onclick=()=>enter(false);
 $('begin').onclick=()=>{
   if(!room)return;
   const info={id:Date.now(),mode};
+  if(mode==='D')info.teams=Object.fromEntries(peers().map(p=>[p.presence.pid,p.presence.team]));
   room.presence({match:info});startMatch(info);
 };
 let scanning=null,sentReady=false;
@@ -960,9 +1035,10 @@ function resetRange(drones){
   targets.forEach((t,i)=>{t.down=drones?1+i*1.5:0;t.r=drones?0:undefined;t.move=drones?1:i%2});
 }
 function startMatch(info){
-  if(!['A','B','C'].includes(info.mode))return;
+  if(!['A','B','C','D'].includes(info.mode))return;
+  if(info.mode==='D'&&!(info.teams&&info.teams[pid]))return;
   lastId=info.id;
-  match={id:info.id,mode:info.mode,left:180,time:0,score:0,hp:100,sent:'',dmg:{}};
+  match={id:info.id,mode:info.mode,teams:info.teams||{},left:180,time:0,score:0,hp:100,sent:'',dmg:{}};
   stopScan();
   resetRange(false);mark=null;faces=[];facesAt=0;
   GUNS.forEach(g=>g.ammo=g.mag);loading=0;
@@ -980,27 +1056,43 @@ function tick(dt){
   const sent=match.score+'/'+match.hp;
   if(sent!==match.sent){match.sent=sent;room.presence({score:match.score,hp:match.hp})}
   const down=match.mode==='B'&&(match.hp<=0||peers().some(p=>p.presence.m===match.id&&p.presence.hp<=0));
+  const lost=match.mode==='D'&&(teamOut('r')||teamOut('b'));
   const tagged=match.mode==='C'&&(match.score>0||peers().some(p=>p.presence.m===match.id&&p.presence.score>0));
-  if(down||tagged||(match.mode==='A'&&match.left<=0))endMatch();
+  if(down||tagged||lost||(match.mode==='A'&&match.left<=0))endMatch();
+}
+// A team is out when every member has no health left or has left the room.
+function teamOut(team){
+  return Object.keys(match.teams).filter(id=>match.teams[id]===team).every(id=>{
+    if(id===pid)return match.hp<=0;
+    const p=peers().find(v=>v.presence.pid===id);
+    return!p||(p.presence.m===match.id&&p.presence.hp<=0);
+  });
 }
 let ended=null;
 function endMatch(){
-  ended={id:match.id,mode:match.mode};match=null;playing=false;held=false;
+  ended={id:match.id,mode:match.mode};
+  if(match.mode==='D'){ended.teams=match.teams;ended.winner=teamOut('r')?(teamOut('b')?'':'b'):'r'}match=null;playing=false;held=false;
   show('p-end');results();
 }
 function results(){
   if(!ended)return;
-  const key=ended.mode==='B'?'hp':'score';
+  const key=ended.mode==='B'||ended.mode==='D'?'hp':'score';
   const rows=peers().filter(p=>p.presence.m===ended.id).sort((a,b)=>b.presence[key]-a.presence[key]);
   const name=p=>String(p.presence.name).slice(0,14);
   $('result').textContent=ended.mode!=='A'&&rows[0]?T.over+' · '+T.winner+': '+name(rows[0]):T.over;
-  list($('scores'),rows.map((p,i)=>(i+1)+'. '+name(p)+' : '+(ended.mode==='B'?T.health+' ':'')+(+p.presence[key]||0)));
+  list($('scores'),rows.map((p,i)=>(i+1)+'. '+name(p)+(ended.teams?' ('+T[TEAM[ended.teams[p.presence.pid]]]+')':'')+' : '+(key==='hp'?T.health+' ':'')+(+p.presence[key]||0)));
+  if(ended.mode==='D')$('result').textContent=T.over+(ended.winner?' · '+T.winner+': '+T[TEAM[ended.winner]]:'');
 }
 $('again').onclick=()=>{show(room?'p-lobby':'p-room');lobby()};
 $('practice').onclick=()=>{match=null;resetRange(false);show(null);playing=true};
 $('quit').onclick=async()=>{await leave();show('p-room')};
 $('leave').onclick=async()=>{playing=false;held=false;await leave();show('p-room')};
 
+for(const[l,a,b]of[['en','Person detector loading…','Person detector failed: aim at faces'],['hi','इंसान पहचानने वाला लोड हो रहा है…','पहचान लोड नहीं हुई: चेहरे पर निशाना लगाएँ'],['pa','ਇਨਸਾਨ ਪਛਾਣਨ ਵਾਲਾ ਲੋਡ ਹੋ ਰਿਹਾ ਹੈ…','ਪਛਾਣ ਲੋਡ ਨਹੀਂ ਹੋਈ: ਚਿਹਰੇ ’ਤੇ ਨਿਸ਼ਾਨਾ ਲਗਾਓ']]){TEXT[l].loadingPeople=a;TEXT[l].faceOnly=b}
+for(const[l,v]of[['en',['D. Team battle','Choose your team','Red team','Blue team','Teammate!','You are out']],
+  ['hi',['D. टीम मुकाबला','अपनी टीम चुनें','लाल टीम','नीली टीम','अपनी टीम का साथी!','आप बाहर हैं']],
+  ['pa',['D. ਟੀਮ ਮੁਕਾਬਲਾ','ਆਪਣੀ ਟੀਮ ਚੁਣੋ','ਲਾਲ ਟੀਮ','ਨੀਲੀ ਟੀਮ','ਆਪਣੀ ਟੀਮ ਦਾ ਸਾਥੀ!','ਤੁਸੀਂ ਬਾਹਰ ਹੋ']]])
+  [TEXT[l].modeD,TEXT[l].pickTeam,TEXT[l].red,TEXT[l].blue,TEXT[l].mate,TEXT[l].youOut]=v;
 $('name').value=load('rr-name');
 setLanguage(TEXT[load('rr-lang')]?load('rr-lang'):'en');
 if(Date.now()-load('rr-resume')<120000)show('p-gun');
