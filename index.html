@@ -318,11 +318,13 @@ function hsv(r,g,b){
 }
 const hueGap=(a,b)=>Math.abs(((a-b)%360+540)%360-180);
 // Pixels of the camera picture around a point on the screen.
+let frozen=null;
+const eye=()=>frozen||video,eyeW=()=>frozen?frozen.width:video.videoWidth,eyeH=()=>frozen?frozen.height:video.videoHeight;
 function patch(x,y,radius){
-  const vw=video.videoWidth,vh=video.videoHeight;
+  const vw=eyeW(),vh=eyeH();
   if(!vw)return[];
   const k=Math.max(cv.width/vw,cv.height/vh)*zoom,side=Math.max(2,radius*2/k);
-  pctx.drawImage(video,vw/2+(x-cv.width/2)/k-side/2,vh/2+(y-cv.height/2)/k-side/2,side,side,0,0,24,24);
+  pctx.drawImage(eye(),vw/2+(x-cv.width/2)/k-side/2,vh/2+(y-cv.height/2)/k-side/2,side,side,0,0,24,24);
   const d=pctx.getImageData(0,0,24,24).data,out=[];
   for(let i=0;i<d.length;i+=4)out.push(hsv(d[i],d[i+1],d[i+2]));
   return out;
@@ -352,12 +354,12 @@ const view=document.createElement('canvas'),vctx=view.getContext('2d',{willReadF
 let faces=[],facesAt=0,mark=null;
 const canDetect=()=>!!(window.tracking&&tracking.ViolaJones&&tracking.ViolaJones.classifiers.face);
 function findFaces(){
-  const vw=video.videoWidth,vh=video.videoHeight;
+  const vw=eyeW(),vh=eyeH();
   if(!vw||!canDetect())return[];
   if(performance.now()-facesAt<150)return faces;
   view.width=300;view.height=Math.round(300*cv.height/cv.width);
   const k=Math.max(cv.width/vw,cv.height/vh)*zoom,toScreen=cv.width/view.width;
-  vctx.drawImage(video,vw/2-cv.width/2/k,vh/2-cv.height/2/k,cv.width/k,cv.height/k,0,0,view.width,view.height);
+  vctx.drawImage(eye(),vw/2-cv.width/2/k,vh/2-cv.height/2/k,cv.width/k,cv.height/k,0,0,view.width,view.height);
   try{
     const data=vctx.getImageData(0,0,view.width,view.height).data;
     faces=tracking.ViolaJones.detect(data,view.width,view.height,1,1.25,1.5,.1,tracking.ViolaJones.classifiers.face)
@@ -408,20 +410,50 @@ async function loadPeople(){
     detectorState='ready';watchPeople();
   }catch(e){detectorState='failed'}
 }
-// Keeps looking at the camera while a friend game is running.
+// Draws what is on screen right now (from the camera or a frozen picture) and finds the people in it.
+async function findPeople(source,sw,sh,atZoom){
+  seeView.width=256;seeView.height=Math.round(256*cv.height/cv.width);
+  const k=Math.max(cv.width/sw,cv.height/sh)*atZoom,up=cv.width/seeView.width;
+  seeView.getContext('2d').drawImage(source,sw/2-cv.width/2/k,sh/2-cv.height/2/k,cv.width/k,cv.height/k,0,0,seeView.width,seeView.height);
+  const found=await detector.detect(seeView,8,.4);
+  return found.filter(d=>d.class==='person').map(d=>({x:d.bbox[0]*up,y:d.bbox[1]*up,w:d.bbox[2]*up,h:d.bbox[3]*up}));
+}
+let slowPhone=false,looks=0,lookTime=0;
+// Fast phones keep watching, resting three times as long as each look takes.
+// A slow phone would stutter, so it stops watching and looks only at the moment of a shot.
 async function watchPeople(){
-  const vw=video.videoWidth,vh=video.videoHeight;
-  if(playing&&match&&match.mode!=='A'&&vw&&!document.hidden){
-    seeView.width=300;seeView.height=Math.round(300*cv.height/cv.width);
-    const k=Math.max(cv.width/vw,cv.height/vh)*zoom,up=cv.width/seeView.width,taken=performance.now();
-    seeView.getContext('2d').drawImage(video,vw/2-cv.width/2/k,vh/2-cv.height/2/k,cv.width/k,cv.height/k,0,0,seeView.width,seeView.height);
+  if(slowPhone){people=[];return}
+  let took=0;
+  if(playing&&match&&match.mode!=='A'&&video.videoWidth&&!document.hidden){
+    const taken=performance.now();
     try{
-      const found=await detector.detect(seeView,8,.4);
-      people=found.filter(d=>d.class==='person').map(d=>({x:d.bbox[0]*up,y:d.bbox[1]*up,w:d.bbox[2]*up,h:d.bbox[3]*up}));
-      peopleAt=taken;
+      people=await findPeople(video,video.videoWidth,video.videoHeight,zoom);peopleAt=taken;
+      took=performance.now()-taken;
+      // the first two looks include warming up
+      if(++looks>2){lookTime=lookTime?lookTime*.6+took*.4:took;if(lookTime>130)slowPhone=true}
     }catch(e){}
   }else people=[];
-  setTimeout(watchPeople,120);
+  setTimeout(watchPeople,Math.max(150,took*3));
+}
+// Slow phones: freeze the picture at the shot, then judge every waiting shot on that picture.
+let waiting=[];
+const freeze=document.createElement('canvas');
+async function judgeLater(shot){
+  waiting.push(shot);
+  if(waiting.length>1)return;
+  const vw=video.videoWidth,vh=video.videoHeight;
+  if(!vw){waiting=[];return}
+  const scale=Math.min(1,640/Math.max(vw,vh)),atZoom=zoom;
+  freeze.width=Math.round(vw*scale);freeze.height=Math.round(vh*scale);
+  freeze.getContext('2d').drawImage(video,0,0,freeze.width,freeze.height);
+  let found=null;
+  try{found=await findPeople(freeze,freeze.width,freeze.height,atZoom)}catch(e){}
+  const shotsNow=waiting.splice(0);
+  if(!found)return;
+  const now=zoom;
+  zoom=atZoom;frozen=freeze;people=found;peopleAt=performance.now();facesAt=0;
+  try{for(const s of shotsNow)if(match&&match.id===s.id)judge(s)}
+  finally{zoom=now;frozen=null;facesAt=0}
 }
 const seenPeople=()=>performance.now()-peopleAt<900?people:[];
 // The smallest detected person under this point of the screen.
@@ -447,12 +479,16 @@ function whoIsHit(x,y,rivals,big){
   return{who:rival,part:full&&down<.17?'head':full&&down>.58?'legs':'body',box};
 }
 function tagShot(){
-  const rivals=peers().filter(p=>!p.sameTab&&p.presence.m===match.id);
-  if(!rivals.length)return;
   const big=gun.n>1,F=focal();
   const ang=Math.random()*6.283,off=big?0:Math.tan(Math.random()*gun.spread*(aiming?.35:1)*Math.PI/180)*F;
   const x=cv.width/2+Math.cos(ang)*off,y=cv.height/2+Math.sin(ang)*off;
   if(match.mode==='D'&&match.hp<=0)return;
+  const shot={x,y,big,gun,id:match.id};
+  if(slowPhone&&detectorState==='ready')judgeLater(shot);else judge(shot);
+}
+function judge({x,y,big,gun}){
+  const rivals=peers().filter(p=>!p.sameTab&&p.presence.m===match.id);
+  if(!rivals.length)return;
   const got=whoIsHit(x,y,rivals,big);
   if(got&&match.mode==='D'){
     const mate=match.teams[got.who]===match.teams[pid],target=rivals.find(p=>p.presence.pid===got.who);
