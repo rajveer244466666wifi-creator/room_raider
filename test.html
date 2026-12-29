@@ -452,6 +452,7 @@ async function judgeLater(shot){
   freeze.width=Math.round(vw*scale);freeze.height=Math.round(vh*scale);
   freeze.getContext('2d').drawImage(video,0,0,freeze.width,freeze.height);
   let found=null;
+  await bulletFirst();
   try{found=await findPeople(freeze,freeze.width,freeze.height,atZoom)}catch(e){}
   const shotsNow=waiting.splice(0);
   if(!found)return;
@@ -492,14 +493,64 @@ function whoIsHit(x,y,rivals,big){
 }
 // ---- Body parts: marks every pixel of a person as head, arm, body or leg, so a small
 // visible piece of someone hiding can be hit. Looks only at the moment of a shot.
-let parter=null,partsState='',slowParts=0;
+let parter=null,partsState='',slowParts=0,partsCost=0;
+// Looking for a person freezes the screen for a moment on a weak phone. So the picture is
+// kept at once, the bullet is allowed to fly, and only then is the picture checked.
+const bulletFirst=()=>inWorker?Promise.resolve():new Promise(done=>requestAnimationFrame(()=>setTimeout(done,slowPhone||partsCost>100?230:0)));
 const cut=document.createElement('canvas');
+let inWorker=false;
+function partsWorker(){
+  self.onmessage=async({data:m})=>{
+    try{
+      if(m.libs){
+        importScripts(...m.libs);
+        await tf.setBackend('webgl');await tf.ready();
+        // without the graphics chip it would be far too slow
+        if(tf.getBackend()!=='webgl')throw new Error('no webgl');
+        self.net=await bodyPix.load(m.model);
+        postMessage({id:m.id});
+      }else{
+        const picture=tf.browser.fromPixels(new ImageData(m.pixels,m.size,m.size));
+        const seg=await self.net.segmentPersonParts(picture,m.options);
+        picture.dispose();
+        postMessage({id:m.id,data:seg.data,width:seg.width,height:seg.height});
+      }
+    }catch(e){postMessage({id:m.id,error:String(e)})}
+  };
+}
+const PARTS_MODEL={architecture:'MobileNetV1',outputStride:16,multiplier:.5,quantBytes:2};
+const PARTS_LIBS=['https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js','https://cdn.jsdelivr.net/npm/@tensorflow-models/body-pix@2.2.1/dist/body-pix.min.js'];
+// Returns something that looks like the model but does its work in the worker.
+async function workerParts(){
+  const url=URL.createObjectURL(new Blob(['('+partsWorker+')()'],{type:'text/javascript'}));
+  const worker=new Worker(url),jobs=new Map();
+  let next=0;
+  const ask=(msg,wait,move)=>new Promise((done,fail)=>{
+    const id=++next,timer=setTimeout(()=>{jobs.delete(id);fail(new Error('worker silent'))},wait);
+    jobs.set(id,{done:r=>{clearTimeout(timer);done(r)},fail:e=>{clearTimeout(timer);fail(e)}});
+    worker.postMessage({...msg,id},move||[]);
+  });
+  worker.onmessage=({data:r})=>{const job=jobs.get(r.id);if(!job)return;jobs.delete(r.id);r.error?job.fail(new Error(r.error)):job.done(r)};
+  worker.onerror=()=>{jobs.forEach(j=>j.fail(new Error('worker failed')));jobs.clear()};
+  const model={segmentPersonParts(picture,options){
+    const size=picture.width,pixels=picture.getContext('2d').getImageData(0,0,size,size).data;
+    return ask({pixels,size,options},8000,[pixels.buffer]);
+  }};
+  try{
+    await ask({libs:PARTS_LIBS,model:PARTS_MODEL},45000);
+    const blank=document.createElement('canvas');blank.width=blank.height=slowPhone?193:257;blank.getContext('2d').fillRect(0,0,blank.width,blank.height);
+    await model.segmentPersonParts(blank,{flipHorizontal:false,internalResolution:'full'});
+  }catch(e){worker.terminate();throw e}
+  return model;
+}
 async function loadParts(){
   if(partsState)return;
   partsState='loading';
+  try{parter=await workerParts();inWorker=true;partsState='ready';return}catch(e){}
+  // this browser cannot do that: run it inside the game as before
   try{
     if(!window.bodyPix)await addScript('https://cdn.jsdelivr.net/npm/@tensorflow-models/body-pix@2.2.1/dist/body-pix.min.js');
-    parter=await bodyPix.load({architecture:'MobileNetV1',outputStride:16,multiplier:.5,quantBytes:2});
+    parter=await bodyPix.load(PARTS_MODEL);
     // the very first run is slow: do it now, not on the first shot
     const blank=document.createElement('canvas');blank.width=blank.height=slowPhone?193:257;blank.getContext('2d').fillRect(0,0,blank.width,blank.height);
     await parter.segmentPersonParts(blank,{flipHorizontal:false,internalResolution:'full'});
@@ -582,16 +633,18 @@ async function judgeParts(shot){
   const scale=Math.min(1,960/Math.max(vw,vh)),atZoom=zoom,still=document.createElement('canvas');
   still.width=Math.round(vw*scale);still.height=Math.round(vh*scale);
   still.getContext('2d').drawImage(video,0,0,still.width,still.height);
+  await bulletFirst();
   const began=performance.now();
   let see=null;
   try{
     see=await lookAt(still,atZoom,.55);
     if(!slowPhone&&performance.now()-began<500&&!aimed.some(s=>struckAt(see,s.x,s.y)))see=await lookAt(still,atZoom,.95);
   }catch(e){partsState='failed'}
+  partsCost=performance.now()-began;
   const shots=aimed.splice(0);
   if(!see){shots.forEach(judge);return}
   // a phone that needs too long, twice over, goes back to the quicker box method
-  if(performance.now()-began>1500&&++slowParts>2)partsState='slow';
+  if(performance.now()-began>(inWorker?4000:1500)&&++slowParts>2)partsState='slow';
   for(const s of shots){
     if(!match||match.id!==s.id)continue;
     const rivals=peers().filter(p=>!p.sameTab&&p.presence.m===match.id);
@@ -1019,6 +1072,7 @@ function frame(now){
     ...peers().filter(p=>!p.sameTab&&p.presence.m===match.id).map(p=>(match.teams[p.presence.pid]===match.teams[pid]?'🤝 ':'')+String(p.presence.name).slice(0,14)+' '+(+p.presence.hp||0))].join(' · ');
   if(match&&match.mode!=='A'&&detectorState!=='ready')$('stats').textContent+=' · '+(detectorState==='failed'?T.faceOnly:T.loadingPeople);
   if(quality<2&&!(match&&match.mode!=='A'))$('stats').textContent+=' · '+(quality?T.tilt:T.noMotion);
+  if(match&&match.mode!=='A'&&partsState==='ready')$('stats').textContent+=inWorker?' · ⚡ smooth':' · normal';
   $('ammo').textContent=loading?T.loading:gun.ammo+' / '+gun.mag;
   requestAnimationFrame(frame);
 }
