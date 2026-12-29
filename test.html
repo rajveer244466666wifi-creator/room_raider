@@ -408,7 +408,7 @@ async function loadPeople(){
       await addScript('https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js');
     }
     detector=await cocoSsd.load({base:'lite_mobilenet_v2'});
-    detectorState='ready';watchPeople();
+    detectorState='ready';watchPeople();loadParts();
   }catch(e){detectorState='failed'}
 }
 // Draws what is on screen right now (from the camera or a frozen picture) and finds the people in it.
@@ -431,7 +431,11 @@ async function watchPeople(){
       people=await findPeople(video,video.videoWidth,video.videoHeight,zoom);peopleAt=taken;
       took=performance.now()-taken;
       // the first two looks include warming up
-      if(++looks>2){lookTime=lookTime?lookTime*.6+took*.4:took;if(lookTime>130)slowPhone=true}
+      if(++looks>2){lookTime=lookTime?lookTime*.6+took*.4:took;if(lookTime>130){
+        slowPhone=true;
+        const track=video.srcObject&&video.srcObject.getVideoTracks()[0];
+        if(track&&track.applyConstraints)track.applyConstraints({width:{ideal:960},height:{ideal:540}}).catch(()=>{});
+      }}
     }catch(e){}
   }else people=[];
   setTimeout(watchPeople,Math.max(150,took*3));
@@ -486,18 +490,128 @@ function whoIsHit(x,y,rivals,big){
   const down=(y-box.y)/box.h,full=box.h>box.w*2.2;
   return{...found,part:full&&down<.17?'head':full&&down>.58?'legs':'body',box};
 }
+// ---- Body parts: marks every pixel of a person as head, arm, body or leg, so a small
+// visible piece of someone hiding can be hit. Looks only at the moment of a shot.
+let parter=null,partsState='',slowParts=0;
+const cut=document.createElement('canvas');
+async function loadParts(){
+  if(partsState)return;
+  partsState='loading';
+  try{
+    if(!window.bodyPix)await addScript('https://cdn.jsdelivr.net/npm/@tensorflow-models/body-pix@2.2.1/dist/body-pix.min.js');
+    parter=await bodyPix.load({architecture:'MobileNetV1',outputStride:16,multiplier:.5,quantBytes:2});
+    // the very first run is slow: do it now, not on the first shot
+    const blank=document.createElement('canvas');blank.width=blank.height=slowPhone?193:257;blank.getContext('2d').fillRect(0,0,blank.width,blank.height);
+    await parter.segmentPersonParts(blank,{flipHorizontal:false,internalResolution:'full'});
+    partsState='ready';
+  }catch(e){partsState='failed'}
+}
+const partName=id=>id<2?'head':id<14?'body':'legs';
+// Makes a dim picture brighter for the model. Returns true if it was dim.
+function brighten(g,n,rgb){
+  let sum=0;for(let i=0;i<rgb.length;i+=64)sum+=rgb[i]*.3+rgb[i+1]*.59+rgb[i+2]*.11;
+  const mean=sum/(rgb.length/64);
+  if(mean>=95)return false;
+  const gamma=Math.max(.4,Math.log(115/255)/Math.log(Math.max(8,mean)/255));
+  const lift=new Uint8ClampedArray(256);for(let v=0;v<256;v++)lift[v]=255*Math.pow(v/255,gamma);
+  const out=g.createImageData(n,n);
+  for(let i=0;i<rgb.length;i+=4){out.data[i]=lift[rgb[i]];out.data[i+1]=lift[rgb[i+1]];out.data[i+2]=lift[rgb[i+2]];out.data[i+3]=255}
+  g.putImageData(out,0,0);
+  return true;
+}
+// Looks closely at the area round the crosshair in the frozen picture.
+// width = how much of the screen width to look at: a narrow look enlarges far players.
+async function lookAt(source,atZoom,width){
+  const side=cv.width*width,left=(cv.width-side)/2,top=cv.height/2-side/2,n=slowPhone?193:257;
+  cut.width=cut.height=n;
+  const k=Math.max(cv.width/source.width,cv.height/source.height)*atZoom;
+  const g=cut.getContext('2d',{willReadFrequently:true});
+  g.drawImage(source,source.width/2+(left-cv.width/2)/k,source.height/2+(top-cv.height/2)/k,side/k,side/k,0,0,n,n);
+  // colours are read from the picture as the camera saw it, the same way as when scanning
+  const rgb=g.getImageData(0,0,n,n).data,dim=brighten(g,n,rgb);
+  const seg=await parter.segmentPersonParts(cut,{flipHorizontal:false,internalResolution:'full',segmentationThreshold:dim?.45:.6});
+  return{ids:seg.data,w:seg.width,h:seg.height,rgb,left,top,scale:seg.width/side,n};
+}
+// Who did a shot at screen point (x,y) strike? Only the person's own pixels count.
+// Is there any person pixel at this shot?
+function struckAt({ids,w,h,left,top,scale},x,y){
+  const mx=Math.round((x-left)*scale),my=Math.round((y-top)*scale);
+  for(let dy=-3;dy<=3;dy++)for(let dx=-3;dx<=3;dx++){const px=mx+dx,py=my+dy;if(px>=0&&py>=0&&px<w&&py<h&&ids[py*w+px]>=0)return true}
+  return false;
+}
+function struckBy(see,x,y,rivals){
+  const{ids,w,h,rgb,left,top,scale,n}=see,mx=Math.round((x-left)*scale),my=Math.round((y-top)*scale),slack=3;
+  // the person pixel nearest the shot, allowing for a few pixels of error
+  let at=-1,best=slack*slack+1;
+  for(let dy=-slack;dy<=slack;dy++)for(let dx=-slack;dx<=slack;dx++){
+    const px=mx+dx,py=my+dy,d=dx*dx+dy*dy;
+    if(px>=0&&py>=0&&px<w&&py<h&&ids[py*w+px]>=0&&d<best){best=d;at=py*w+px}
+  }
+  if(at<0)return null;
+  // everything joined to that pixel is the same visible person
+  const seen=new Uint8Array(w*h),list=[at];seen[at]=1;
+  let x0=w,y0=h,x1=0,y1=0;
+  for(let i=0;i<list.length;i++){
+    const p=list[i],px=p%w,py=p/w|0;
+    x0=Math.min(x0,px);x1=Math.max(x1,px);y0=Math.min(y0,py);y1=Math.max(y1,py);
+    for(const q of[px>0?p-1:-1,px<w-1?p+1:-1,py>0?p-w:-1,py<h-1?p+w:-1])
+      if(q>=0&&!seen[q]&&ids[q]>=0){seen[q]=1;list.push(q)}
+  }
+  if(list.length<12)return null;
+  // clothing colour comes from this person only: the chest if it shows, else what is visible
+  const chest=list.filter(p=>ids[p]===12||ids[p]===13),use=chest.length>=60?chest:list.filter(p=>ids[p]>1);
+  const step=Math.max(1,use.length/500),colours=[];
+  for(let i=0;i<use.length;i+=step){
+    const p=use[i|0],ix=Math.min(n-1,(p%w+.5)*n/w|0),iy=Math.min(n-1,((p/w|0)+.5)*n/h|0),o=(iy*n+ix)*4;
+    colours.push(hsv(rgb[o],rgb[o+1],rgb[o+2]));
+  }
+  const only=rivals.length===1?rivals[0].presence.pid:null;
+  // with one friend, a face or a small piece of him is enough; a full chest must match his colour
+  const found=only&&(!(shirts.get(only)||[]).length||chest.length<60)?{who:only}:friendAt([colours],rivals);
+  if(!found.who&&!found.unsure)return null;
+  return{...found,part:partName(ids[at]),box:{x:left+x0/scale,y:top+y0/scale,w:(x1-x0+1)/scale,h:(y1-y0+1)/scale}};
+}
+// One frozen picture serves every shot fired while the model is still working.
+let aimed=[];
+async function judgeParts(shot){
+  aimed.push(shot);
+  if(match){match.last='…';match.lastAt=performance.now()}
+  if(aimed.length>1)return;
+  const vw=video.videoWidth,vh=video.videoHeight;
+  if(!vw){aimed=[];return}
+  const scale=Math.min(1,960/Math.max(vw,vh)),atZoom=zoom,still=document.createElement('canvas');
+  still.width=Math.round(vw*scale);still.height=Math.round(vh*scale);
+  still.getContext('2d').drawImage(video,0,0,still.width,still.height);
+  const began=performance.now();
+  let see=null;
+  try{
+    see=await lookAt(still,atZoom,.55);
+    if(!slowPhone&&performance.now()-began<500&&!aimed.some(s=>struckAt(see,s.x,s.y)))see=await lookAt(still,atZoom,.95);
+  }catch(e){partsState='failed'}
+  const shots=aimed.splice(0);
+  if(!see){shots.forEach(judge);return}
+  // a phone that needs too long, twice over, goes back to the quicker box method
+  if(performance.now()-began>1500&&++slowParts>2)partsState='slow';
+  for(const s of shots){
+    if(!match||match.id!==s.id)continue;
+    const rivals=peers().filter(p=>!p.sameTab&&p.presence.m===match.id);
+    match.last='';judge({...s,got:struckBy(see,s.x,s.y,rivals)});
+  }
+}
 function tagShot(){
   const big=gun.n>1,F=focal();
   const ang=Math.random()*6.283,off=big?0:Math.tan(Math.random()*gun.spread*(aiming?.35:1)*Math.PI/180)*F;
   const x=cv.width/2+Math.cos(ang)*off,y=cv.height/2+Math.sin(ang)*off;
   if(match.mode==='D'&&match.hp<=0)return;
   const shot={x,y,big,gun,id:match.id};
-  if(slowPhone&&detectorState==='ready')judgeLater(shot);else judge(shot);
+  if(partsState==='ready')judgeParts(shot);
+  else if(slowPhone&&detectorState==='ready')judgeLater(shot);else judge(shot);
 }
-function judge({x,y,big,gun}){
+function judge(shot){
+  const{x,y,big,gun}=shot;
   const rivals=peers().filter(p=>!p.sameTab&&p.presence.m===match.id);
   if(!rivals.length)return;
-  const got=whoIsHit(x,y,rivals,big);
+  const got='got'in shot?shot.got:whoIsHit(x,y,rivals,big);
   if(got&&got.unsure){match.last=T.unsure;match.lastAt=performance.now();return}
   if(got&&match.mode==='D'){
     const mate=match.teams[got.who]===match.teams[pid],target=rivals.find(p=>p.presence.pid===got.who);
@@ -968,7 +1082,7 @@ async function ready(useCamera){
   if(!listening){listening=true;listen()}
   if(useCamera&&!video.srcObject){
     try{
-      video.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
+      video.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280},height:{ideal:720}}});
       await video.play();
     }catch(e){video.srcObject=null;$('note').textContent=T.noCam;return}
   }
