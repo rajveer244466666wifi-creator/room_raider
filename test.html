@@ -415,15 +415,15 @@ async function loadPeople(){
       await addScript('https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js');
     }
     detector=await cocoSsd.load({base:'lite_mobilenet_v2'});
-    detectorState='ready';watchPeople();loadParts();
+    detectorState='ready';await timeBoxes();watchPeople();loadParts();
   }catch(e){detectorState='failed'}
 }
 // Draws what is on screen right now (from the camera or a frozen picture) and finds the people in it.
-async function findPeople(source,sw,sh,atZoom){
+async function findPeople(source,sw,sh,atZoom,friend){
   seeView.width=256;seeView.height=Math.round(256*cv.height/cv.width);
   const k=Math.max(cv.width/sw,cv.height/sh)*atZoom,up=cv.width/seeView.width;
   seeView.getContext('2d').drawImage(source,sw/2-cv.width/2/k,sh/2-cv.height/2/k,cv.width/k,cv.height/k,0,0,seeView.width,seeView.height);
-  const found=await detector.detect(seeView,8,.4);
+  const found=friend?await askFriend(friend,{boxes:true,picture:seeView.toDataURL('image/jpeg',.75)}):await detector.detect(seeView,8,.4);
   return found.filter(d=>d.class==='person').map(d=>({x:d.bbox[0]*up,y:d.bbox[1]*up,w:d.bbox[2]*up,h:d.bbox[3]*up}));
 }
 let slowPhone=false,looks=0,lookTime=0;
@@ -459,8 +459,9 @@ async function judgeLater(shot){
   freeze.width=Math.round(vw*scale);freeze.height=Math.round(vh*scale);
   freeze.getContext('2d').drawImage(video,0,0,freeze.width,freeze.height);
   let found=null;
-  await bulletFirst();
-  try{found=await findPeople(freeze,freeze.width,freeze.height,atZoom)}catch(e){}
+  const friend=helper();
+  if(!friend)await bulletFirst();
+  try{found=await findPeople(freeze,freeze.width,freeze.height,atZoom,friend&&friend.presence.pid)}catch(e){}
   const shotsNow=waiting.splice(0);
   if(!found)return;
   const now=zoom;
@@ -552,7 +553,15 @@ async function workerParts(){
 }
 // ---- A weak phone lets a stronger friend's phone do the heavy check, so its own screen never
 // freezes. It sends a small picture of the spot it aimed at and gets back which pixels are a person.
-let myCost=Infinity,sentCost=-1,asked=0,helperFails=0;
+let myCost=Infinity,boxCost=Infinity,sentCost='',asked=0,helperFails=0;
+async function timeBoxes(){
+  try{
+    const blank=document.createElement('canvas');blank.width=blank.height=256;blank.getContext('2d').fillRect(0,0,256,256);
+    await detector.detect(blank);
+    const t=performance.now();await detector.detect(blank);boxCost=performance.now()-t;
+    tellCost();
+  }catch(e){}
+}
 const answers=new Map();
 // Each phone tells the others how long one check takes it (0 = do not ask me).
 function tellCost(){
@@ -560,30 +569,43 @@ function tellCost(){
   // in the background a middling phone can help too; without that only a fast one should
   const able=inWorker?myCost<(slowPhone?400:800):!slowPhone&&myCost<250;
   const cost=partsState==='ready'&&able?Math.round(myCost):0;
-  if(cost!==sentCost){sentCost=cost;room.presence({cost})}
+  // a fast phone without the body model can still find whole people for a friend
+  const box=!slowPhone&&detectorState==='ready'&&boxCost<250?Math.round(boxCost):0;
+  if(cost+'/'+box!==sentCost){sentCost=cost+'/'+box;room.presence({cost,box})}
 }
 // The friend who should check for this phone, or null to do it here.
+// boxes = the friend can only say where whole people are, not which part was hit.
 function helper(){
   if(!room||!match||helperFails>=3||!(slowPhone||myCost>250))return null;
-  return peers().filter(p=>!p.sameTab&&p.presence.cost>0&&p.presence.cost<myCost)
-    .sort((a,b)=>a.presence.cost-b.presence.cost)[0]||null;
+  const friends=peers().filter(p=>!p.sameTab),best=(key,under)=>friends.filter(p=>p.presence[key]>0&&p.presence[key]<under).sort((a,b)=>a.presence[key]-b.presence[key])[0];
+  const parts=best('cost',myCost);
+  if(parts)return{presence:parts.presence,boxes:false};
+  const whole=slowPhone&&best('box',Infinity);
+  return whole?{presence:whole.presence,boxes:true}:null;
 }
 const pack=ids=>{const out=[];for(let i=0,n=1;i<ids.length;i++,n++)if(ids[i]!==ids[i+1]){out.push(ids[i],n);n=0}return out};
 const unpack=(runs,length)=>{const ids=new Int8Array(length).fill(-1);for(let i=0,at=0;i<runs.length;i+=2){ids.fill(runs[i],at,at+runs[i+1]);at+=runs[i+1]}return ids};
-const helperModel=who=>({segmentPersonParts(picture,options){
-  return new Promise((done,fail)=>{
-    const id=++asked,timer=setTimeout(()=>{answers.delete(id);helperFails++;fail(new Error('helper silent'))},3500);
-    answers.set(id,a=>{clearTimeout(timer);helperFails=0;done({data:unpack(a.runs,a.width*a.height),width:a.width,height:a.height})});
-    room.send(who,{look:id,picture:picture.toDataURL('image/jpeg',.75),options});
-  });
+const askFriend=(who,job)=>new Promise((done,fail)=>{
+  const id=++asked,timer=setTimeout(()=>{answers.delete(id);helperFails++;fail(new Error('helper silent'))},3500);
+  answers.set(id,a=>{clearTimeout(timer);helperFails=0;done(a.found||a)});
+  room.send(who,{...job,look:id});
+});
+const helperModel=who=>({segmentPersonParts:async(picture,options)=>{
+  const a=await askFriend(who,{options,picture:picture.toDataURL('image/jpeg',.75)});
+  return{data:unpack(a.runs,a.width*a.height),width:a.width,height:a.height};
 }});
 async function onHelp(m){
   if(m.answer){const done=answers.get(m.answer);if(done){answers.delete(m.answer);done(m)}return}
-  if(!m.look||partsState!=='ready')return;
+  if(!m.look||(m.boxes?detectorState!=='ready':partsState!=='ready'))return;
   try{
     const img=new Image();img.src=m.picture;await img.decode();
     const c=document.createElement('canvas');c.width=img.width;c.height=img.height;
     c.getContext('2d',{willReadFrequently:true}).drawImage(img,0,0);
+    if(m.boxes){
+      const found=await detector.detect(c,8,.4);
+      if(room)room.send(m.from,{answer:m.look,found:found.map(d=>({class:d.class,bbox:d.bbox}))});
+      return;
+    }
     const seg=await parter.segmentPersonParts(c,m.options);
     if(room)room.send(m.from,{answer:m.look,runs:pack(seg.data),width:seg.width,height:seg.height});
   }catch(e){}
@@ -688,7 +710,7 @@ async function judgeParts(shot){
   if(!helper())await bulletFirst();
   const began=performance.now();
   let see=null;
-  const friend=helper(),model=friend?helperModel(friend.presence.pid):parter;
+  const near=helper(),friend=near&&!near.boxes?near:null,model=friend?helperModel(friend.presence.pid):parter;
   try{
     see=await lookAt(still,atZoom,.55,model);
     if(!friend&&!slowPhone&&performance.now()-began<500&&!aimed.some(s=>struckAt(see,s.x,s.y)))see=await lookAt(still,atZoom,.95,model);
@@ -714,7 +736,9 @@ function tagShot(){
   const x=cv.width/2+Math.cos(ang)*off,y=cv.height/2+Math.sin(ang)*off;
   if(match.mode==='D'&&match.hp<=0)return;
   const shot={x,y,big,gun,id:match.id};
-  if(helper()||partsState==='ready')judgeParts(shot);
+  const near=helper();
+  if(near&&near.boxes)judgeLater(shot);
+  else if(near||partsState==='ready')judgeParts(shot);
   else if(slowPhone&&detectorState==='ready')judgeLater(shot);else judge(shot);
 }
 function judge(shot){
@@ -1129,8 +1153,11 @@ function frame(now){
     ...peers().filter(p=>!p.sameTab&&p.presence.m===match.id).map(p=>(match.teams[p.presence.pid]===match.teams[pid]?'🤝 ':'')+String(p.presence.name).slice(0,14)+' '+(+p.presence.hp||0))].join(' · ');
   if(match&&match.mode!=='A'&&detectorState!=='ready')$('stats').textContent+=' · '+(detectorState==='failed'?T.faceOnly:T.loadingPeople);
   if(quality<2&&!(match&&match.mode!=='A'))$('stats').textContent+=' · '+(quality?T.tilt:T.noMotion);
-  if(match&&match.mode!=='A'&&partsState==='ready')$('stats').textContent+=inWorker?' · ⚡ smooth':' · normal';
-  if(match&&match.mode!=='A'&&helper())$('stats').textContent+=' · 🤝 '+String(helper().presence.name).slice(0,14)+' checks';
+  if(match&&match.mode!=='A'){
+    const h=helper();
+    $('stats').textContent+=' · [v6 '+(slowPhone?'slow':'fast')+' · '+(partsState==='ready'?(inWorker?'⚡':'normal'):partsState||'wait')+' · '+
+      (h?'🤝 '+String(h.presence.name).slice(0,14)+(h.boxes?' (whole body)':''):'no helper')+']';
+  }
   $('ammo').textContent=loading?T.loading:gun.ammo+' / '+gun.mag;
   requestAnimationFrame(frame);
 }
@@ -1224,7 +1251,7 @@ async function enter(asHost){
     if(!api)throw 0;
     room=await api.join('rr-'+c);
     if(room.onMessage)room.onMessage(onHelp);
-    sentCost=-1;helperFails=0;
+    sentCost='';helperFails=0;
     code=c;isHost=asHost;joinedAt=Date.now();
     await room.presence({name:myName(),host:asHost,at:joinedAt,match:null,m:0,score:0,hp:100,pid,dmg:{},ready:false});
     sentReady=false;shirts.clear();
